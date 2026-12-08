@@ -1,0 +1,78 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env: { POSTGRES_PASSWORD: postgres }
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 5s --health-retries 10
+    env:
+      DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 24, cache: pnpm }
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm audit --prod --audit-level high
+      - run: pnpm lint # circular-dependency check, ESLint, Prettier
+      - run: pnpm typecheck
+      - run: pnpm build
+      - run: pnpm test
+      - name: Validate Prometheus rules
+        run: docker run --rm -v "$PWD/ops/prometheus:/r:ro" --entrypoint promtool prom/prometheus:v3.5.0 check rules /r/rules.yml /r/alerts.yml
+
+  e2e:
+    # Staging-style smoke test: real image, real database, backup/restore, graceful stop.
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start the stack
+        run: |
+          {
+            echo "POSTGRES_PASSWORD=$(openssl rand -hex 16)"
+            echo "ALLOW_PRIVATE_TARGETS=true" # scan the stack's own exposed-host service (refused in production)
+            echo "SKIP_DOMAIN_VERIFICATION=true"
+            echo "GIT_SHA=${{ github.sha }}"
+          } > .env
+          docker compose --profile dev --profile monitoring up -d --build --wait
+      - name: Smoke test (target, verification, scheduled scan of the exposed-host service, report names its Redis and Docker API)
+        run: scripts/smoke.sh http://localhost:3000 "$(docker compose exec -T api node dist/keys.js ci)"
+      - name: Alert rules loaded and worker metrics scraped
+        run: |
+          for i in $(seq 1 20); do
+            curl -s 'http://localhost:9090/api/v1/query?query=scans_total' | grep -q '"result":\[{' && break
+            sleep 3
+          done
+          curl -s 'http://localhost:9090/api/v1/query?query=scans_total' | grep -q '"result":\[{'
+          curl -sf http://localhost:9090/api/v1/rules | grep -q WorkerStalled
+      - run: scripts/backup-restore-test.sh
+      - name: Graceful stop exits 0
+        run: |
+          docker compose stop api worker
+          for s in api worker; do test "$(docker inspect -f '{{.State.ExitCode}}' "$(docker compose ps -aq $s)")" = 0; done
+      - if: failure()
+        run: docker compose --profile dev --profile monitoring logs
+      - if: always()
+        run: docker compose --profile dev --profile monitoring down -v
+
+  image:
+    # Images are tagged with the commit SHA so any previous build can be redeployed for rollback.
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t exposure-scanner:${{ github.sha }} .
+      - name: Scan image (Trivy, fail on fixable HIGH/CRITICAL)
+        run: docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:0.69.3 image --exit-code 1 --severity HIGH,CRITICAL --ignore-unfixed exposure-scanner:${{ github.sha }}

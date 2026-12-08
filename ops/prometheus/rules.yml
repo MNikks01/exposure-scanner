@@ -1,0 +1,15 @@
+groups:
+  - name: latency
+    rules:
+      - record: route:http_request_duration_seconds:p95_5m
+        expr: histogram_quantile(0.95, sum by (le, route) (rate(http_request_duration_seconds_bucket[5m])))
+      - record: route:http_request_duration_seconds:p99_5m
+        expr: histogram_quantile(0.99, sum by (le, route) (rate(http_request_duration_seconds_bucket[5m])))
+      - record: job:http_requests:error_ratio_5m
+        expr: sum by (job) (rate(http_request_duration_seconds_count{status_code=~"5.."}[5m])) / clamp_min(sum by (job) (rate(http_request_duration_seconds_count[5m])), 1e-9)
+  - name: scans
+    rules:
+      - record: scans:failure_ratio_1h
+        expr: sum(rate(scans_total{outcome="failed"}[1h])) / clamp_min(sum(rate(scans_total[1h])), 1e-9)
+      - record: alerts:failure_ratio_1h
+        expr: sum(rate(alerts_total{outcome="failed"}[1h])) / clamp_min(sum(rate(alerts_total[1h])), 1e-9)

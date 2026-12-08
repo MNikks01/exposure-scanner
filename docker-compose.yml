@@ -1,0 +1,72 @@
+x-app: &app
+  build: .
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  restart: unless-stopped
+  stop_grace_period: 35s
+  depends_on:
+    postgres: { condition: service_healthy }
+  environment: &env
+    DATABASE_URL: postgres://esk:${POSTGRES_PASSWORD}@postgres:5432/esk
+    ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+    SCAN_CONCURRENCY: ${SCAN_CONCURRENCY:-20}
+    PROBE_TIMEOUT_MS: ${PROBE_TIMEOUT_MS:-3000}
+    WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-4}
+    # Dev and CI only (refused when APP_ENV=production): let the stack scan its own exposed-host service.
+    ALLOW_PRIVATE_TARGETS: ${ALLOW_PRIVATE_TARGETS:-false}
+    SKIP_DOMAIN_VERIFICATION: ${SKIP_DOMAIN_VERIFICATION:-false}
+    CORS_ORIGINS: ${CORS_ORIGINS:-}
+    SENTRY_DSN: ${SENTRY_DSN:-}
+    APP_ENV: ${APP_ENV:-development}
+    GIT_SHA: ${GIT_SHA:-}
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: esk
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: esk
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U esk"]
+      interval: 5s
+      retries: 10
+    restart: unless-stopped
+
+  api:
+    <<: *app
+    ports: ["3000:3000"]
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/healthz"]
+      interval: 10s
+
+  worker:
+    <<: *app
+    command: ["node", "dist/worker.js"]
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9091/healthz"]
+      interval: 30s
+
+  # A deliberately exposed machine to scan in dev and CI (Redis and Docker API open). Never deploy it.
+  exposed-host:
+    build: .
+    profiles: [dev]
+    command: ["node", "dist/dev/exposed-host.js"]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 6379"]
+      interval: 5s
+
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    profiles: [monitoring]
+    volumes: ["./ops/prometheus:/etc/prometheus:ro"]
+    ports: ["9090:9090"]
+    depends_on: [api, worker]
+
+volumes:
+  pgdata:
