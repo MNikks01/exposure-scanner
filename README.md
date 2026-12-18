@@ -2,6 +2,8 @@
 
 Shows a small business what it exposes to the internet. It scans the business's own hosts on a schedule from the outside, as an attacker would, writes a plain-English risk report, and alerts when something new opens up.
 
+![exposure-scanner demo](docs/demo.gif)
+
 ## Features
 
 - **Targets:** a domain plus up to 10 hosts under it (default: the domain and `www`), scanned every `intervalHours` (default 24).
